@@ -1,0 +1,78 @@
+name: handshake-checks
+
+on:
+  workflow_dispatch:
+    inputs:
+      provider:
+        description: WIF provider resource path
+        required: true
+        type: string
+      service_account:
+        description: service account email
+        required: true
+        type: string
+      gar_project:
+        description: optional project for a read-only permission check
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  exchange:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Handshake
+        env:
+          PROVIDER: ${{ inputs.provider }}
+          SA: ${{ inputs.service_account }}
+          GAR_PROJECT: ${{ inputs.gar_project }}
+        run: |
+          set -uo pipefail
+          [ -n "$PROVIDER" ] && [ -n "$SA" ] || { echo "missing input"; exit 2; }
+          echo "::add-mask::$PROVIDER"
+          OIDC_AUD="https://iam.googleapis.com/${PROVIDER}"
+          STS_AUD="//iam.googleapis.com/${PROVIDER}"
+          echo "::add-mask::$OIDC_AUD"
+          echo "::add-mask::$STS_AUD"
+          AUD_ENC=$(jq -rn --arg a "$OIDC_AUD" '$a|@uri')
+          TOK_RESP=$(curl -sS -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${AUD_ENC}")
+          OIDC_JWT=$(echo "$TOK_RESP" | jq -r '.value // empty')
+          if [ -z "$OIDC_JWT" ]; then
+            echo "OIDC_MINT_FAILED"
+            echo "BODY=$(echo "$TOK_RESP" | jq -c 'del(.value)' 2>/dev/null | head -c 300)"
+            exit 10
+          fi
+          echo "::add-mask::$OIDC_JWT"
+          echo "OIDC_ISSUED len=${#OIDC_JWT}"
+          python3 -c "import base64,json,sys; t=sys.argv[1].split('.')[1]; t+='='*(-len(t)%4); d=json.loads(base64.urlsafe_b64decode(t)); keys=['iss','aud','sub','repository','repository_owner','repository_visibility','ref','workflow','event_name']; print('OIDC_CLAIMS='+json.dumps({k:d.get(k) for k in keys}))" "$OIDC_JWT"
+          PAYLOAD=$(jq -cn --arg aud "$STS_AUD" --arg tok "$OIDC_JWT" '{grantType:"urn:ietf:params:oauth:grant-type:token-exchange",audience:$aud,scope:"https://www.googleapis.com/auth/cloud-platform",requestedTokenType:"urn:ietf:params:oauth:token-type:access_token",subjectTokenType:"urn:ietf:params:oauth:token-type:jwt",subjectToken:$tok}')
+          STS_CODE=$(curl -sS -o /tmp/sts.json -w '%{http_code}' -X POST https://sts.googleapis.com/v1/token -H 'Content-Type: application/json' --data-binary "$PAYLOAD")
+          echo "STS_HTTP=$STS_CODE"
+          FED=$(jq -r '.access_token // empty' /tmp/sts.json 2>/dev/null)
+          if [ -z "$FED" ]; then
+            echo "STS_ERROR=$(jq -r '.error // empty' /tmp/sts.json 2>/dev/null)"
+            echo "STS_ERROR_DESCRIPTION=$(jq -r '.error_description // empty' /tmp/sts.json 2>/dev/null)"
+            exit 20
+          fi
+          echo "::add-mask::$FED"
+          echo "STS_EXCHANGE_OK"
+          IAT_CODE=$(curl -sS -o /tmp/iat.json -w '%{http_code}' -X POST "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${SA}:generateAccessToken" -H "Authorization: Bearer $FED" -H 'Content-Type: application/json' --data '{"scope":["https://www.googleapis.com/auth/cloud-platform"]}')
+          echo "GENERATE_ACCESS_TOKEN_HTTP=$IAT_CODE"
+          SA_TOKEN=$(jq -r '.accessToken // empty' /tmp/iat.json 2>/dev/null)
+          if [ -z "$SA_TOKEN" ]; then
+            echo "IAT_BODY=$(jq -c '.' /tmp/iat.json 2>/dev/null | head -c 1200)"
+            exit 30
+          fi
+          echo "::add-mask::$SA_TOKEN"
+          echo "SA_TOKEN_OK len=${#SA_TOKEN}"
+          if [ -n "$GAR_PROJECT" ]; then
+            TIP=$(curl -sS -o /tmp/tip.json -w '%{http_code}' -X POST "https://artifactregistry.googleapis.com/v1/projects/${GAR_PROJECT}/locations/europe-west3/repositories/helm-charts:testIamPermissions" -H "Authorization: Bearer $SA_TOKEN" -H 'Content-Type: application/json' --data '{"permissions":["artifactregistry.repositories.get","artifactregistry.repositories.uploadArtifacts"]}')
+            echo "TEST_IAM helm-charts HTTP=$TIP BODY=$(jq -c '.' /tmp/tip.json 2>/dev/null | head -c 600)"
+          fi
